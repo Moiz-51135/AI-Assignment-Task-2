@@ -5,6 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 import json
 import asyncio
 import os
+import httpx
 from openai import OpenAI
 from dotenv import load_dotenv
 
@@ -137,153 +138,131 @@ RESOURCES YOU CAN REFER TO:
 Remember: Your goal is to educate, protect, and empower users to avoid scams while providing support for those who may have been targeted.
 """
 
+class ConnectionManager:
+    def __init__(self):
+        self.active_connections: list[WebSocket] = []
+
+    async def connect(self, websocket: WebSocket):
+        await websocket.accept()
+        self.active_connections.append(websocket)
+
+    def disconnect(self, websocket: WebSocket):
+        self.active_connections.remove(websocket)
+
+    async def send_personal_message(self, message: str, websocket: WebSocket):
+        await websocket.send_text(message)
+
+manager = ConnectionManager()
+
 @app.get("/", response_class=HTMLResponse)
 async def get_index():
     with open("templates/index.html", "r") as f:
         return HTMLResponse(content=f.read())
 
-@app.websocket("/ws")
-async def websocket_endpoint(websocket: WebSocket):
-    await websocket.accept()
-    
+@app.get("/session")
+async def get_session():
+    """Generate ephemeral token for real-time API"""
     try:
-        # Create OpenAI real-time session
-        print("WebSocket: Creating session for real-time API...")
-        
-        session_response = await client.beta.realtime.sessions.create(
-            model="gpt-4o-realtime-preview-2025-06-03",
-            voice="alloy",
-            instructions=SCAMGUARD_KNOWLEDGE,
-            input_audio_format="pcm16",
-            output_audio_format="pcm16",
-            turn_detection={
-                "type": "server_vad",
-                "threshold": 0.5,
-                "prefix_padding_ms": 300,
-                "silence_duration_ms": 200,
-            }
-        )
-        
-        print(f"WebSocket: Session creation response status: {session_response.status_code}")
-        print(f"WebSocket: Session creation response: {session_response.json()}")
-        
-        if session_response.status_code != 200:
-            print(f"WebSocket: Session creation failed: {session_response.status_code} - {session_response.text}")
-            await websocket.send_text(json.dumps({
-                "type": "error",
-                "message": "Failed to create OpenAI session"
-            }))
-            return
-        
-        session_data = session_response.json()
-        session_id = session_data["id"]
-        client_secret = session_data["client_secret"]["value"]
-        
-        print(f"WebSocket: Generated client secret: {client_secret[:20]}...")
-        
-        # Connect to OpenAI real-time API
-        async with client.beta.realtime.sessions.connect(
-            session_id,
-            client_secret=client_secret
-        ) as openai_ws:
-            
-            # Forward messages between client and OpenAI
-            async def forward_to_openai():
-                try:
-                    while True:
-                        data = await websocket.receive_text()
-                        message = json.loads(data)
-                        
-                        if message["type"] == "audio":
-                            # Forward audio data to OpenAI
-                            await openai_ws.send({
-                                "type": "input_audio_buffer.append",
-                                "audio": message["audio"]
-                            })
-                        elif message["type"] == "audio_buffer.commit":
-                            await openai_ws.send({
-                                "type": "input_audio_buffer.commit",
-                                "timestamp": message.get("timestamp")
-                            })
-                        elif message["type"] == "conversation.item.create":
-                            await openai_ws.send({
-                                "type": "conversation.item.create",
-                                "item": {
-                                    "type": "message",
-                                    "role": "user",
-                                    "content": message["content"]
-                                }
-                            })
-                        elif message["type"] == "response.create":
-                            await openai_ws.send({
-                                "type": "response.create",
-                                "response": {
-                                    "modalities": ["text", "audio"]
-                                }
-                            })
-                        elif message["type"] == "response.delta":
-                            await openai_ws.send({
-                                "type": "response.delta",
-                                "delta": {
-                                    "type": "response.delta",
-                                    "delta": message["delta"]
-                                }
-                            })
-                        elif message["type"] == "response.done":
-                            await openai_ws.send({
-                                "type": "response.done",
-                                "response": {
-                                    "type": "response.done"
-                                }
-                            })
-                            
-                except WebSocketDisconnect:
-                    print("WebSocket: Client disconnected")
-                except Exception as e:
-                    print(f"WebSocket: Error in forward_to_openai: {e}")
-            
-            # Forward messages from OpenAI to client
-            async def forward_to_client():
-                try:
-                    async for event in openai_ws:
-                        if event["type"] == "response.audio.delta":
-                            await websocket.send_text(json.dumps({
-                                "type": "audio",
-                                "audio": event["delta"]
-                            }))
-                        elif event["type"] == "response.text.delta":
-                            await websocket.send_text(json.dumps({
-                                "type": "text",
-                                "text": event["delta"]
-                            }))
-                        elif event["type"] == "response.done":
-                            await websocket.send_text(json.dumps({
-                                "type": "response_done"
-                            }))
-                        elif event["type"] == "error":
-                            await websocket.send_text(json.dumps({
-                                "type": "error",
-                                "message": event["error"]["message"]
-                            }))
-                            
-                except Exception as e:
-                    print(f"WebSocket: Error in forward_to_client: {e}")
-            
-            # Run both forwarding functions concurrently
-            await asyncio.gather(
-                forward_to_openai(),
-                forward_to_client()
+        print("Creating session for real-time API...")
+        # Create ephemeral token using direct HTTP request
+        async with httpx.AsyncClient() as http_client:
+            response = await http_client.post(
+                "https://api.openai.com/v1/realtime/sessions",
+                headers={
+                    "Authorization": f"Bearer {client.api_key}",
+                    "Content-Type": "application/json"
+                },
+                json={
+                    "model": "gpt-4o-realtime-preview-2025-06-03",
+                    "instructions": SCAMGUARD_KNOWLEDGE,
+                    "voice": "alloy"
+                }
             )
             
-    except WebSocketDisconnect:
-        print("WebSocket: Client disconnected")
+            print(f"Session creation response status: {response.status_code}")
+            print(f"Session creation response: {response.text}")
+            
+            if response.status_code == 200:
+                data = response.json()
+                client_secret = data.get("client_secret", {}).get("value")
+                print(f"Generated client secret: {client_secret[:20]}..." if client_secret else "No client secret")
+                return {
+                    "client_secret": {
+                        "value": client_secret
+                    }
+                }
+            else:
+                print(f"Session creation failed: {response.status_code} - {response.text}")
+                return {"error": "Failed to create session"}
+                
     except Exception as e:
-        print(f"WebSocket: Error: {e}")
-        await websocket.send_text(json.dumps({
-            "type": "error",
-            "message": str(e)
-        }))
+        print(f"Error creating session: {e}")
+        return {"error": "Failed to create session"}
+
+@app.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket):
+    await manager.connect(websocket)
+    try:
+        while True:
+            data = await websocket.receive_text()
+            message_data = json.loads(data)
+            
+            if message_data["type"] == "session_request":
+                # Handle session request for real-time API
+                try:
+                    print("WebSocket: Creating session for real-time API...")
+                    async with httpx.AsyncClient() as http_client:
+                        response = await http_client.post(
+                            "https://api.openai.com/v1/realtime/sessions",
+                            headers={
+                                "Authorization": f"Bearer {client.api_key}",
+                                "Content-Type": "application/json"
+                            },
+                            json={
+                                "model": "gpt-4o-realtime-preview-2025-06-03",
+                                "instructions": SCAMGUARD_KNOWLEDGE,
+                                "voice": "alloy"
+                            }
+                        )
+                        
+                        print(f"WebSocket: Session creation response status: {response.status_code}")
+                        print(f"WebSocket: Session creation response: {response.text}")
+                        
+                        if response.status_code == 200:
+                            data = response.json()
+                            client_secret = data.get("client_secret", {}).get("value")
+                            print(f"WebSocket: Generated client secret: {client_secret[:20]}..." if client_secret else "No client secret")
+                            
+                            await manager.send_personal_message(
+                                json.dumps({
+                                    "type": "session_response",
+                                    "client_secret": client_secret
+                                }),
+                                websocket
+                            )
+                        else:
+                            print(f"WebSocket: Session creation failed: {response.status_code} - {response.text}")
+                            await manager.send_personal_message(
+                                json.dumps({
+                                    "type": "error",
+                                    "message": "Failed to create real-time session"
+                                }),
+                                websocket
+                            )
+                            
+                except Exception as e:
+                    print(f"WebSocket: Error creating session: {e}")
+                    await manager.send_personal_message(
+                        json.dumps({
+                            "type": "error",
+                            "message": "Failed to create real-time session"
+                        }),
+                        websocket
+                    )
+                    
+    except WebSocketDisconnect:
+        manager.disconnect(websocket)
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=8000) 

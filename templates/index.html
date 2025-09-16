@@ -449,7 +449,7 @@
                     <div class="spinner"></div>
                     <p>Establishing secure voice connection...</p>
                 `;
-                console.log('Initializing real-time voice with token:', clientSecret ? 'Token received' : 'No token');
+                console.log('Initializing real-time voice with token:', clientSecret ? 'Token received' : 'No token');                                                                                                  
                 
                 // Create peer connection
                 pc = new RTCPeerConnection();
@@ -545,7 +545,7 @@
             document.getElementById('voiceButton').innerHTML = '⏹️ Stop Protection Chat';
             document.getElementById('voiceButton').className = 'voice-button recording';
             
-            // Request session from server
+            // Send session request to server
             ws.send(JSON.stringify({
                 type: 'session_request'
             }));
